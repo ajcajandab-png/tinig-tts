@@ -5,8 +5,8 @@
 
 const ALLOWED_ORIGINS = ['https://ajcajandab-png.github.io'];
 const VOICES = {
-  'fil-PH-AngeloNeural': 'Microsoft Server Speech Text to Speech Voice (fil-PH, AngeloNeural)',
-  'fil-PH-BlessicaNeural': 'Microsoft Server Speech Text to Speech Voice (fil-PH, BlessicaNeural)',
+  'fil-PH-AngeloNeural': 'fil-PH-AngeloNeural',
+  'fil-PH-BlessicaNeural': 'fil-PH-BlessicaNeural',
 };
 const MAX_CHARS = 1500;
 
@@ -28,7 +28,7 @@ export default {
     };
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     if (request.method === 'GET') {
-      return json({ ok: true, name: 'Tinig voice helper', voices: Object.keys(VOICES) }, 200, cors);
+      return json({ ok: true, name: 'Tinig voice helper', version: 2, voices: Object.keys(VOICES) }, 200, cors);
     }
     if (request.method !== 'POST') return json({ error: 'Use POST' }, 405, cors);
     if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: 'Not allowed from this site' }, 403, cors);
@@ -61,8 +61,7 @@ function escapeXml(s) {
 
 async function synthesize(text, voiceName, speed) {
   const gec = await secMsGec();
-  const connId = crypto.randomUUID().replace(/-/g, '');
-  const url = `${WSS_BASE}?Ocp-Apim-Subscription-Key=${TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${GEC_VERSION}&ConnectionId=${connId}`;
+  const url = `${WSS_BASE}?Ocp-Apim-Subscription-Key=${TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${GEC_VERSION}`;
   const resp = await fetch(url, {
     headers: {
       'Upgrade': 'websocket',
@@ -77,46 +76,56 @@ async function synthesize(text, voiceName, speed) {
   if (!ws) throw new Error('Microsoft refused the connection (HTTP ' + resp.status + ')');
   ws.accept();
 
-  const ts = new Date().toUTCString();
   const pct = Math.round((speed - 1) * 100);
   const rate = (pct >= 0 ? '+' : '') + pct + '%';
   const reqId = crypto.randomUUID().replace(/-/g, '');
 
   return await new Promise((resolve, reject) => {
     const parts = [];
-    let total = 0, finished = false;
+    const seen = [];   // what Microsoft sent, to explain a failure
+    let total = 0, finished = false, chain = Promise.resolve();
     const done = (err) => {
       if (finished) return; finished = true; clearTimeout(timer);
       try { ws.close(1000, 'done'); } catch (e) {}
       if (err) return reject(err);
-      if (!total) return reject(new Error('No audio came back'));
+      if (!total) return reject(new Error('No audio came back [' + seen.slice(0, 8).join(' | ') + ']'));
       const out = new Uint8Array(total); let o = 0;
       for (const p of parts) { out.set(p, o); o += p.length; }
       resolve(out);
     };
     const timer = setTimeout(() => done(new Error('Timed out waiting for audio')), 25000);
-    ws.addEventListener('message', (ev) => {
-      if (typeof ev.data === 'string') {
-        if (ev.data.includes('Path:turn.end')) done();
+    const handle = async (data) => {
+      if (finished) return;
+      if (typeof data === 'string') {
+        const path = (data.match(/Path:([^\r\n]*)/) || [])[1] || '?';
+        seen.push(path === 'turn.end' || path === 'turn.start' || path === 'response' ? path : 'text ' + data.slice(0, 160).replace(/\s+/g, ' '));
+        if (path === 'turn.end') done();
         return;
       }
-      const buf = new Uint8Array(ev.data);
-      if (buf.length < 2) return;
+      let buf;
+      if (data instanceof ArrayBuffer) buf = new Uint8Array(data);
+      else if (ArrayBuffer.isView(data)) buf = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      else if (data && typeof data.arrayBuffer === 'function') buf = new Uint8Array(await data.arrayBuffer());
+      else { seen.push('unknown frame ' + typeof data); return; }
+      if (buf.length < 2) { seen.push('short frame'); return; }
       const headerLen = (buf[0] << 8) | buf[1];
-      if (headerLen + 2 > buf.length) return;
+      if (headerLen + 2 > buf.length) { seen.push('bad frame'); return; }
       const header = new TextDecoder().decode(buf.subarray(2, 2 + headerLen));
-      if (!header.includes('Path:audio')) return;
+      if (!/Path:\s*audio/.test(header)) { if (seen.length < 8) seen.push('binary ' + header.slice(0, 80).replace(/\s+/g, ' ')); return; }
       const audio = buf.subarray(2 + headerLen);
       if (audio.length) { parts.push(audio.slice()); total += audio.length; }
-    });
-    ws.addEventListener('close', (ev) => done(total ? null : new Error('Connection closed (' + ev.code + ')')));
+    };
+    // Handle frames strictly in order, even when one needs an async read.
+    ws.addEventListener('message', (ev) => { chain = chain.then(() => handle(ev.data)).catch((e) => done(e)); });
+    ws.addEventListener('close', (ev) => { chain.then(() => done(total ? null : new Error('Connection closed (' + ev.code + ' ' + (ev.reason || '') + ') [' + seen.slice(0, 8).join(' | ') + ']'))); });
     ws.addEventListener('error', () => done(new Error('Connection error')));
 
-    ws.send(`X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
-      '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}');
-    ws.send(`X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
-      `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='fil-PH'><voice name='${voiceName}'>` +
-      `<prosody pitch='+0Hz' rate='${rate}' volume='+0%'>${escapeXml(text)}</prosody></voice></speak>`);
+    // Same messages as node-edge-tts 1.2.12, which works with the new endpoint.
+    ws.send('Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n' +
+      '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"true"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}');
+    ws.send(`X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n` +
+      `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="fil-PH">` +
+      `<voice name="${voiceName}"><prosody rate="${rate}" pitch="+0Hz" volume="+0%">${escapeXml(text)}</prosody></voice></speak>`);
   });
 }
 
